@@ -38,30 +38,22 @@ info "内存大小: ${RAM_GB}GB"
 # 根据内存自动选择模型
 if [ "$RAM_GB" -ge 32 ]; then
     WHISPER_MODEL="large-v3"
-    OLLAMA_MODEL="qwen2.5:7b"
     PRESET="高配（32GB+）"
 elif [ "$RAM_GB" -ge 16 ]; then
     WHISPER_MODEL="medium"
-    OLLAMA_MODEL="qwen2.5:3b"
     PRESET="标准（16GB）"
 elif [ "$RAM_GB" -ge 8 ]; then
     WHISPER_MODEL="small"
-    OLLAMA_MODEL="qwen2.5:3b"
     PRESET="轻量（8GB）"
 else
     WHISPER_MODEL="base"
-    OLLAMA_MODEL=""
-    PRESET="精简（≤4GB，无润色）"
+    PRESET="精简（≤4GB）"
 fi
 
 echo ""
 echo -e "  推荐配置方案：${BOLD}${PRESET}${NC}"
 echo -e "  Whisper 模型：${BOLD}${WHISPER_MODEL}${NC}"
-if [ -n "$OLLAMA_MODEL" ]; then
-    echo -e "  润色模型：    ${BOLD}${OLLAMA_MODEL}${NC}"
-else
-    echo -e "  润色模型：    ${YELLOW}不安装（内存不足）${NC}"
-fi
+echo -e "  文字润色：    ${BOLD}规则清理（极速，无需 LLM）${NC}"
 echo ""
 read -p "  确认以上配置并继续安装？[Y/n] " CONFIRM
 CONFIRM=${CONFIRM:-Y}
@@ -87,7 +79,7 @@ fi
 # ── 系统依赖 ─────────────────────────────────────────────
 title "系统依赖"
 
-for pkg in sox portaudio ffmpeg; do
+for pkg in sox portaudio; do
     if brew list "$pkg" &>/dev/null; then
         ok "$pkg"
     else
@@ -96,15 +88,6 @@ for pkg in sox portaudio ffmpeg; do
     fi
 done
 
-# Ollama（仅内存充足时安装）
-if [ -n "$OLLAMA_MODEL" ]; then
-    if brew list ollama &>/dev/null || command -v ollama &>/dev/null; then
-        ok "ollama"
-    else
-        warn "安装 ollama..."
-        brew install ollama --quiet
-    fi
-fi
 
 # ── Hammerspoon 检查 ─────────────────────────────────────
 title "Hammerspoon"
@@ -170,26 +153,6 @@ print('下载完成')
 "
 fi
 
-# ── Ollama 模型 ───────────────────────────────────────────
-if [ -n "$OLLAMA_MODEL" ]; then
-    title "润色模型（$OLLAMA_MODEL）"
-
-    # 启动服务
-    if ! curl -s http://localhost:11434 &>/dev/null; then
-        warn "启动 Ollama 服务..."
-        brew services start ollama
-        sleep 3
-    else
-        ok "Ollama 服务运行中"
-    fi
-
-    if ollama list 2>/dev/null | grep -q "${OLLAMA_MODEL}"; then
-        ok "$OLLAMA_MODEL 已安装"
-    else
-        warn "下载 $OLLAMA_MODEL..."
-        ollama pull "$OLLAMA_MODEL"
-    fi
-fi
 
 # ── 写入脚本文件 ──────────────────────────────────────────
 title "写入配置文件"
@@ -221,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(""); return
         segments, _ = MODEL.transcribe(
             audio_file, language="zh",
-            initial_prompt="以下是普通话的句子，请使用简体中文，并添加正确的标点符号。",
+            initial_prompt="以下是普通话的句子，请使用简体中文，并添加正确的标点符号。常见专有名词：Claude Code、Hammerspoon、Ollama、Whisper、Python、GitHub、Homebrew、macOS、Openclaw。",
             vad_filter=True,
             vad_parameters=dict(min_silence_duration_ms=300, speech_pad_ms=200),
             beam_size=3, condition_on_previous_text=False,
@@ -242,107 +205,104 @@ PYEOF
 ok "server.py"
 
 # transcribe.py
-OLLAMA_ENABLED="false"
-[ -n "$OLLAMA_MODEL" ] && OLLAMA_ENABLED="true"
-
-cat > ~/.voice_input/transcribe.py << PYEOF
+cat > ~/.voice_input/transcribe.py << 'PYEOF'
 #!/usr/bin/env python3
-"""语音转文字脚本 - 调用常驻 Whisper 服务，再用 Ollama 润色"""
-import sys, os, logging, urllib.request, json
+"""
+语音转文字脚本 - 调用常驻 Whisper 服务，规则清理口语
+用法: python3 transcribe.py <音频文件>
+"""
+import sys
+import os
+import re
+import logging
+import urllib.request
+import json
 
 logging.getLogger("faster_whisper").setLevel(logging.ERROR)
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-WHISPER_SERVER  = "http://127.0.0.1:15793"
-OLLAMA_URL      = "http://localhost:11434/api/generate"
-OLLAMA_MODEL    = "${OLLAMA_MODEL}"
-OLLAMA_ENABLED  = ${OLLAMA_ENABLED}
-SKILL_FILE      = os.path.join(os.path.dirname(__file__), "skill.md")
+WHISPER_SERVER = "http://127.0.0.1:15793"
+SKILL_FILE     = os.path.join(os.path.dirname(__file__), "skill.md")
 
-def load_skill():
+def load_filler_words():
+    """从 skill.md 读取要过滤的口语词列表"""
     try:
         with open(SKILL_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
+            content = f.read()
+        for line in content.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return [w.strip() for w in line.split(",") if w.strip()]
     except FileNotFoundError:
-        return "将语音转录文字整理成简体中文书面语，去除口语填充词，添加标点，直接输出结果，不要回答问题。"
+        pass
+    return ["嗯", "啊", "呃", "哦", "那个", "就是", "就是说", "然后呢", "对吧"]
+
+def clean_text(text):
+    """规则清理：去口语词、去重复，速度极快"""
+    fillers = load_filler_words()
+    for word in fillers:
+        text = re.sub(rf'(^|(?<=[，,。！？、]))\s*{re.escape(word)}\s*', r'\1', text)
+        text = re.sub(rf'(?<=[\u4e00-\u9fff]){re.escape(word)}(?=[\u4e00-\u9fff])', '', text)
+    text = re.sub(r'([\u4e00-\u9fff]{1,4})\1+', r'\1', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
 
 def transcribe_via_server(audio_file):
     payload = json.dumps({"file": audio_file}).encode()
-    req = urllib.request.Request(WHISPER_SERVER, data=payload,
-        headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        WHISPER_SERVER,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read()).get("text", "")
 
 def transcribe_direct(audio_file):
     from faster_whisper import WhisperModel
-    model = WhisperModel("${WHISPER_MODEL}", device="cpu", compute_type="int8")
+    model = WhisperModel("medium", device="cpu", compute_type="int8")
     segments, _ = model.transcribe(
-        audio_file, language="zh",
-        initial_prompt="以下是普通话的句子，请使用简体中文，并添加正确的标点符号。",
+        audio_file,
+        language="zh",
+        initial_prompt="以下是普通话的句子，请使用简体中文，并添加正确的标点符号。常见专有名词：Claude Code、Hammerspoon、Ollama、Whisper、Python、GitHub、Homebrew、macOS、Openclaw。",
         vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=300, speech_pad_ms=200),
-        beam_size=3, condition_on_previous_text=False,
-        no_speech_threshold=0.6, compression_ratio_threshold=2.4,
+        beam_size=3,
+        condition_on_previous_text=False,
+        no_speech_threshold=0.6,
+        compression_ratio_threshold=2.4,
     )
     return "".join(seg.text for seg in segments).strip()
 
-def polish_with_ollama(text):
-    if not OLLAMA_ENABLED or not OLLAMA_MODEL or len(text) < 10:
-        return text
-    payload = json.dumps({
-        "model": OLLAMA_MODEL,
-        "system": load_skill(),
-        "prompt": text,
-        "stream": False,
-        "keep_alive": 300,
-        "options": {"temperature": 0.2, "num_predict": 512}
-    }).encode()
-    req = urllib.request.Request(OLLAMA_URL, data=payload,
-        headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read()).get("response", text).strip()
-    except Exception:
-        return text
-
 def transcribe(audio_file):
-    if not os.path.exists(audio_file): sys.exit(1)
-    if os.path.getsize(audio_file) < 1000: sys.exit(0)
+    if not os.path.exists(audio_file):
+        sys.exit(1)
+    if os.path.getsize(audio_file) < 1000:
+        sys.exit(0)
     try:
         raw_text = transcribe_via_server(audio_file)
     except Exception:
         raw_text = transcribe_direct(audio_file)
-    if not raw_text: sys.exit(0)
-    print(polish_with_ollama(raw_text), end="")
+    if not raw_text:
+        sys.exit(0)
+    print(clean_text(raw_text), end="")
 
 if __name__ == "__main__":
-    transcribe(sys.argv[1] if len(sys.argv) > 1 else "/tmp/voice_input.wav")
+    audio_file = sys.argv[1] if len(sys.argv) > 1 else "/tmp/voice_input.wav"
+    transcribe(audio_file)
 PYEOF
 ok "transcribe.py"
 
 # skill.md（不覆盖已有自定义内容）
 if [ ! -f ~/.voice_input/skill.md ]; then
 cat > ~/.voice_input/skill.md << 'MDEOF'
-# 语音润色规则
+# 语音润色规则（词汇配置文件）
 
-你是纯文字整理工具，只做转录文字的清理，绝对不回答任何问题，不生成任何新内容。
+## 要过滤的口语填充词
 
-## 处理规则
-
-- 去除口语填充词：嗯、啊、呃、然后、就是说、对吧、那个
-- 去除重复内容和明显口误
-- 添加正确的标点符号
-- 修正明显错别字
-- 保持原意，只做最小必要修改
-
-## 严格限制
-
-- 输入是提问 → 输出仍是提问，绝不作答
-- 输入是陈述 → 输出仍是陈述，不扩展内容
-- 输出长度应接近输入长度
-- 直接输出整理后的文字，无任何前缀或解释
+嗯, 啊, 呃, 哦, 哎, 唉, 嗯哼, 那个, 就是, 就是说, 然后呢, 对吧, 对不对, 你知道吗, 怎么说呢, 这个这个, 那个那个
 MDEOF
-    ok "skill.md（润色规则，可自定义）"
+    ok "skill.md（词汇配置，可自定义）"
 else
     ok "skill.md（已存在，保留原有内容）"
 fi
@@ -351,18 +311,6 @@ chmod +x ~/.voice_input/server.py ~/.voice_input/transcribe.py
 
 # ── Hammerspoon 配置 ──────────────────────────────────────
 title "Hammerspoon 配置"
-
-OLLAMA_WARMUP_LINE=""
-if [ -n "$OLLAMA_MODEL" ]; then
-OLLAMA_WARMUP_LINE="hs.timer.doAfter(5, function()
-    hs.task.new(\"/usr/bin/curl\", nil, {
-        \"-s\", \"-o\", \"/dev/null\",
-        \"http://localhost:11434/api/generate\",
-        \"-d\", '{\"model\":\"${OLLAMA_MODEL}\",\"prompt\":\"你好\",\"stream\":false,\"keep_alive\":300}',
-        \"-H\", \"Content-Type: application/json\"
-    }):start()
-end)"
-fi
 
 mkdir -p ~/.hammerspoon
 [ -f ~/.hammerspoon/init.lua ] && cp ~/.hammerspoon/init.lua ~/.hammerspoon/init.lua.bak && info "原配置已备份至 init.lua.bak"
@@ -378,8 +326,6 @@ local AUDIO  = "/tmp/voice_input.wav"
 local recordingTask, isRecording = nil, false
 
 hs.task.new(PYTHON, nil, {SERVER}):start()
-
-${OLLAMA_WARMUP_LINE}
 
 local function startRecording()
     if isRecording then return end
@@ -437,4 +383,4 @@ echo "  润色规则  ~/.voice_input/skill.md    ← 可自由编辑"
 echo "  快捷键    ~/.hammerspoon/init.lua"
 echo ""
 echo -e "  ${BOLD}已安装配置：${NC} ${PRESET}"
-echo "  Whisper: ${WHISPER_MODEL}  |  润色: ${OLLAMA_MODEL:-无}"
+echo "  Whisper: ${WHISPER_MODEL}  |  润色: 规则清理（极速）"
