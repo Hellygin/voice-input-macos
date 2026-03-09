@@ -35,12 +35,14 @@ bash install.sh
 
 安装脚本根据你的内存自动选择合适的模型，无需手动配置：
 
-| 内存 | 语音识别模型 | 润色模型 | 下载量 |
-|------|-------------|---------|--------|
-| 32GB+ | Whisper large-v3 | qwen2.5:7b | ~7GB |
-| 16GB  | Whisper medium   | qwen2.5:3b | ~3.4GB |
-| 8GB   | Whisper small    | qwen2.5:3b | ~2.4GB |
-| ≤4GB  | Whisper base     | 无         | ~145MB |
+| 内存 | Apple Silicon | Intel | 润色模型 |
+|------|--------------|-------|---------|
+| 32GB+ | large-v3-mlx | — | qwen2.5:7b |
+| 16GB  | large-v3-turbo（mlx） | medium | qwen2.5:3b |
+| 8GB   | medium-mlx | small | qwen2.5:1.5b |
+| ≤4GB  | small-mlx | base | 无 |
+
+Apple Silicon 使用 mlx-whisper，调用 GPU/Neural Engine 加速，速度更快。
 
 > 首次安装需要下载模型文件，请保持网络连接并耐心等待。
 
