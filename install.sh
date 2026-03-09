@@ -378,6 +378,39 @@ def rule_clean(text):
     return text
 
 
+def _zh_chars(text):
+    return [c for c in text if '\u4e00' <= c <= '\u9fff']
+
+
+def _char_overlap_ratio(src, tgt):
+    src_chars = _zh_chars(src)
+    if not src_chars:
+        return 1.0
+    tgt_set = set(_zh_chars(tgt))
+    return sum(1 for c in src_chars if c in tgt_set) / len(src_chars)
+
+
+def _is_valid_polish(original, polished):
+    """
+    过滤两类 LLM 失控情况：
+    1. 内容偏离原文太远（字符重合率 < 40%）
+    2. 原文是问句但 LLM 输出了答案（重合率 < 50% 且输出不以问号结尾）
+    """
+    if not polished:
+        return False
+    if len(polished) > len(original) * 1.3:
+        return False
+    overlap = _char_overlap_ratio(original, polished)
+    if overlap < 0.4:
+        return False
+    q_markers = ('？', '?', '吗', '呢', '吧')
+    if any(original.rstrip().endswith(m) for m in q_markers):
+        if not any(polished.rstrip().endswith(m) for m in q_markers):
+            if overlap < 0.5:
+                return False
+    return True
+
+
 def llm_polish(text):
     if len(text) < 5:
         return text
@@ -396,7 +429,7 @@ def llm_polish(text):
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             result = json.loads(resp.read()).get("response", "").strip()
-        if result and len(result) <= len(text) * 1.3:
+        if _is_valid_polish(text, result):
             return result
     except Exception:
         pass
